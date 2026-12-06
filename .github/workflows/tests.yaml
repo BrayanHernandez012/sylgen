@@ -1,0 +1,28 @@
+name: Tests
+
+# Run the workflow whenever code is pushed or a pull request is opened
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    # Use a fresh Linux machine provided by GitHub
+    runs-on: ubuntu-latest
+    steps:
+
+      # Download the repository onto that machine
+      - uses: actions/checkout@v4
+
+      # Install Python on that machine
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12.3"
+
+      # Grant execute permissions to the launcher
+      - name: Grant execute permissions to the launcher
+        run: chmod +x sylgen
+
+      # Run every test file in the tests folder
+      - name: Run tests
+        run: python -m unittest discover -s tests -v

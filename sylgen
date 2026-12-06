@@ -1,0 +1,611 @@
+#!/usr/bin/env bash
+
+
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+#
+# Copyright © 2026 BrayanHernandez012
+
+startup_exit_message() {
+    local exit_status=$?
+    case "$exit_status" in
+        129) printf '%s\n' '' "Error: start-up was interrupted by the HUP signal." >&2 ;;
+        130) printf '%s\n' '' "Error: start-up was interrupted by the INT signal." >&2 ;;
+        131) printf '%s\n' '' "Error: start-up was interrupted by the QUIT signal." >&2 ;;
+        143) printf '%s\n' '' "Error: start-up was interrupted by the TERM signal." >&2 ;;
+    esac
+    return 0
+}
+trap startup_exit_message EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 131' QUIT
+
+if [ -z "${BASH_VERSION:-}" ]; then
+    printf '%s\n' '' "Error: sylgen requires Bash." "Run it with 'bash sylgen ...' or directly if it has execute permission." >&2
+    exit 2
+fi
+
+set -euo pipefail
+
+# Show the help text and exit if -h or --help is the only argument.
+if [[ $# -eq 1 && ( $1 == -h || $1 == --help ) ]]; then
+    printf '%s\n' \
+        "sylgen - tools for plant nuclear sequences" \
+        "" \
+        "Usage:" \
+        "  ./sylgen [FILE]" \
+        "  ./sylgen MODE [FILE]" \
+        "  ./sylgen -h | --help" \
+        "" \
+        "Modes:" \
+        "  --dna-analysis    Analyse a DNA sequence" \
+        "  --rna-analysis    Analyse an RNA sequence" \
+        "  --transcription   Transcribe DNA to RNA" \
+        "" \
+        "FILE is the path to a FASTA file. If the mode or the file is not given," \
+        "you will be asked for it." \
+        "" \
+        "To read the FASTA from a pipe, give only the mode:" \
+        "  generator.py | ./sylgen --dna-analysis"
+    exit 0
+fi
+
+# Resolve the actual script location, including PATH invocations and symlinks.
+# Using dirname here would make the launcher fail when PATH does not contain it.
+script_path="${BASH_SOURCE[0]}"
+symlink_hops=0
+if [[ "$script_path" != */* ]]; then
+    if [[ -f "$script_path" ]]; then
+        script_path="$PWD/$script_path"
+    else
+        script_path="$(command -v -- "$script_path" 2>/dev/null)" || {
+            printf '%s\n' '' \
+                "Error: launcher could not be located." \
+                "Run it from its own folder or give its full path." >&2
+            exit 1
+        }
+    fi
+fi
+if [[ "$script_path" != /* ]]; then
+    script_path="$PWD/$script_path"
+fi
+
+while [[ -L "$script_path" ]]; do
+    symlink_hops=$((symlink_hops + 1))
+    if (( symlink_hops > 40 )); then
+        printf '%s\n' '' \
+            "Error: launcher exceeds 40 symbolic links." \
+            "Check for a loop or too many links, and run the original file." >&2
+        exit 1
+    fi
+    if ! command -v readlink >/dev/null 2>&1; then
+        printf '%s\n' '' \
+            "Error: this launcher is a symbolic link, but readlink is missing." \
+            "Install the system utilities or run the original file." >&2
+        exit 1
+    fi
+    link_target="$(readlink -- "$script_path")" || {
+        printf '%s\n' '' "Error: the symbolic link to launcher could not be resolved." >&2
+        exit 1
+    }
+    if [[ "$link_target" == /* ]]; then
+        script_path="$link_target"
+    else
+        script_path="${script_path%/*}/$link_target"
+    fi
+done
+
+project_directory="${script_path%/*}"
+if [[ ! -d "$project_directory" ]]; then
+    printf '%s\n' '' "Error: the directory where launcher is installed could not be accessed." >&2
+    exit 1
+fi
+
+if ! command -v python3 >/dev/null 2>&1; then
+    printf '%s\n' '' \
+        "Error: python3 could not be found in PATH." \
+        "Check that Python 3 is installed and that the open-file limit (ulimit -n) allows opening /dev/null." >&2
+    exit 1
+fi
+
+mode_regex='^--(dna-analysis|rna-analysis|transcription)$'
+tool_module=""
+fasta_file=""
+mode_from_argument=false
+temporary_fasta_file=""
+temporary_prompt_file=""
+temporary_prompt_files=()
+active_child_pid=""
+launching_child=false
+
+cleanup_temporary_fasta() {
+    local exit_status=$?
+    local display_path
+    local signal_name=""
+    local cleanup_path
+    local cleanup_fd
+    local cleanup_result=""
+    local cleanup_read_status
+    local open_file_limit
+    local cleanup_code
+    local cleanup_pid
+    local -a cleanup_paths=()
+    trap - EXIT
+    trap '' HUP INT QUIT TERM
+    case "$exit_status" in
+        129) signal_name=HUP ;;
+        130) signal_name=INT ;;
+        131) signal_name=QUIT ;;
+        143) signal_name=TERM ;;
+    esac
+    if [[ -n "$signal_name" ]]; then
+        printf '%s\n' '' \
+            "Error: execution was interrupted by the $signal_name signal." \
+            "The analysis did not complete." >&2
+    fi
+    if [[ -n "$active_child_pid" ]]; then
+        # Give the Python worker a brief chance to stop cleanly, then force it
+        # down so a blocked stdin read can never hold cleanup indefinitely.
+        kill -s TERM "$active_child_pid" 2>/dev/null || true
+        sleep 0.05
+        kill -s KILL "$active_child_pid" 2>/dev/null || true
+        active_child_pid=""
+    elif [[ "$launching_child" == true ]] && jobs -pr %+ >/dev/null 2>&1; then
+        # A signal can run after Bash forks the worker but before the next
+        # assignment saves $!. Check that the current job is running, then use
+        # the special parameter directly so no stale PID can be targeted.
+        local launching_pid="$!"
+        kill -s TERM "$launching_pid" 2>/dev/null || true
+        sleep 0.05
+        kill -s KILL "$launching_pid" 2>/dev/null || true
+    fi
+
+    for cleanup_path in "${temporary_prompt_files[@]}" "$temporary_prompt_file" "$temporary_fasta_file"; do
+        [[ -n "$cleanup_path" ]] && cleanup_paths+=("$cleanup_path")
+    done
+    if (( ${#cleanup_paths[@]} > 0 )); then
+        cleanup_code=$'import os, sys\nfailed = False\nfor path in sys.argv[1:]:\n    try:\n        os.unlink(path)\n    except FileNotFoundError:\n        pass\n    except OSError:\n        failed = True\nsys.exit(1 if failed else 0)'
+        open_file_limit="$(ulimit -n)"
+        if [[ "$open_file_limit" != unlimited && "$open_file_limit" =~ ^[0-9]+$ ]] && (( open_file_limit < 12 )); then
+            # Bash process substitution needs extra descriptors. Under a very
+            # low limit, perform cleanup synchronously instead of emitting a
+            # shell redirection error and leaving a temporary behind.
+            if ! python3 -S -c "$cleanup_code" "${cleanup_paths[@]}" </dev/null >/dev/null 2>&1; then
+                for cleanup_path in "${cleanup_paths[@]}"; do
+                    printf -v display_path '%q' "$cleanup_path"
+                    printf '%s\n' '' \
+                        "Warning: the temporary file $display_path could not be deleted with the current file-descriptor limit." \
+                        "Check the permissions of the temporary directory and delete it manually if it persists." >&2
+                done
+            fi
+        elif exec {cleanup_fd}< <(python3 -S -c "$cleanup_code" "${cleanup_paths[@]}" </dev/null >/dev/null 2>&1 && printf '%s\n' done); then
+            # The completion marker avoids false alarms from a lagging Bash
+            # job table. The timeout keeps blocked storage from hanging exit.
+            if IFS= read -r -t 2 -u "$cleanup_fd" cleanup_result; then
+                cleanup_read_status=0
+            else
+                cleanup_read_status=$?
+            fi
+            exec {cleanup_fd}<&- || true
+            if [[ "$cleanup_result" == done ]]; then
+                :
+            elif (( cleanup_read_status > 128 )); then
+                for cleanup_path in "${cleanup_paths[@]}"; do
+                    printf -v display_path '%q' "$cleanup_path"
+                    printf '%s\n' '' \
+                        "Warning: the temporary file is still being cleaned up in the background: $display_path." \
+                        "If it still exists after a few seconds, delete it manually and check the permissions and the state of the file system." >&2
+                done
+            else
+                for cleanup_path in "${cleanup_paths[@]}"; do
+                    printf -v display_path '%q' "$cleanup_path"
+                    printf '%s\n' '' \
+                        "Warning: the temporary file $display_path could not be deleted." \
+                        "Check the permissions of the temporary directory and delete it manually if it persists." >&2
+                done
+            fi
+        else
+            # Process substitution can also fail when the caller has already
+            # consumed descriptors below its advertised soft limit.
+            if ! python3 -S -c "$cleanup_code" "${cleanup_paths[@]}" </dev/null >/dev/null 2>&1; then
+                for cleanup_path in "${cleanup_paths[@]}"; do
+                    printf -v display_path '%q' "$cleanup_path"
+                    printf '%s\n' '' \
+                        "Warning: the temporary file $display_path could not be deleted." \
+                        "Check the file-descriptor limit and the permissions of TMPDIR." >&2
+                done
+            fi
+        fi
+    fi
+    exit "$exit_status"
+}
+wait_for_active_child() {
+    # wait returns as soon as Bash receives a trapped signal, which lets the
+    # EXIT handler terminate and reap a worker blocked on stdin.
+    wait "$active_child_pid"
+}
+trap cleanup_temporary_fasta EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 131' QUIT
+
+set_tool_from_mode() {
+    case "$1" in
+        --dna-analysis) tool_module="scripts.dna_analysis" ;;
+        --rna-analysis) tool_module="scripts.rna_analysis" ;;
+        --transcription) tool_module="scripts.transcription" ;;
+        *)
+            printf '%s\n' '' \
+                "Error: invalid mode." \
+                "Use --dna-analysis, --rna-analysis or --transcription." >&2
+            exit 1
+            ;;
+    esac
+}
+
+read_input() {
+    local prompt="$1"
+    local variable_name="$2"
+    local value=""
+    local display_path
+    local reader_code
+    local status
+    local attempt
+    local temp_directory
+    local temp_created=false
+    local read_status=0
+
+    # Capture input byte-for-byte in a bounded Python reader so Bash cannot
+    # silently discard NULs or rewrite a piped path into another filename.
+    if [[ -t 0 ]]; then
+        printf '%s' "$prompt" >&2
+    fi
+    temp_directory="${TMPDIR:-/tmp}"
+    if [[ "$temp_directory" != /* ]]; then
+        temp_directory="$PWD/$temp_directory"
+    fi
+    if [[ ! -d "$temp_directory" ]]; then
+        printf '%s\n' '' \
+            "Error: TMPDIR does not point to an existing directory." \
+            "A temporary file is needed to read the input without altering bytes. Fix TMPDIR or unset it to use /tmp." >&2
+        return 2
+    fi
+    for attempt in {1..10}; do
+        temporary_prompt_file="$temp_directory/plant-input-$$-$RANDOM-$RANDOM-$RANDOM-$RANDOM.tmp"
+        temp_created=true
+        if (umask 077; set -o noclobber; : > "$temporary_prompt_file") 2>/dev/null; then
+            break
+        fi
+        temporary_prompt_file=""
+        temp_created=false
+    done
+    if [[ "$temp_created" != true ]]; then
+        printf '%s\n' '' \
+            "Error: the temporary file for reading the input could not be created." \
+            "Check the permissions and the free space in TMPDIR." >&2
+        return 2
+    fi
+    reader_code=$'import os, sys\nline = bytearray()\nwhile True:\n    chunk = os.read(0, 1)\n    if not chunk:\n        if not line:\n            sys.exit(1)\n        break\n    if chunk == b"\\n":\n        break\n    line.extend(chunk)\n    if len(line) > 16384:\n        sys.exit(4)\nif 0 in line:\n    sys.exit(3)\nsys.stdout.buffer.write(line)'
+    launching_child=true
+    python3 -c "$reader_code" <&0 >"$temporary_prompt_file" 2>/dev/null &
+    active_child_pid=$!
+    launching_child=false
+    if wait_for_active_child; then
+        status=0
+    else
+        status=$?
+    fi
+    active_child_pid=""
+
+    case "$status" in
+        1) return 1 ;;
+        3)
+            printf '%s\n' '' \
+                "Error: the input contains a NUL byte, which cannot be part of a path." \
+                "Enter a valid path again." >&2
+            return 2
+            ;;
+        4)
+            printf '%s\n' '' \
+                "Error: the input line is longer than 16 KiB." \
+                "Enter a shorter path or a valid option." >&2
+            return 2
+            ;;
+        0) ;;
+        *)
+            printf '%s\n' '' \
+                "Error: the input could not be read." \
+                "Check the input stream and try again." >&2
+            return 2
+            ;;
+    esac
+
+    # The reader already rejected NUL and stopped before newline. Bash can
+    # therefore load this bounded byte string without a command substitution
+    # that blocks in a signal-sensitive child process.
+    if IFS= read -r -d '' value < "$temporary_prompt_file"; then
+        printf '%s\n' '' \
+            "Error: the temporary input file contains unexpected data." \
+            "Try again." >&2
+        return 2
+    else
+        read_status=$?
+    fi
+    if (( read_status != 1 )); then
+        printf '%s\n' '' \
+            "Error: the input that was read could not be recovered." \
+            "Check the free space and the permissions in TMPDIR." >&2
+        return 2
+    fi
+
+    temporary_prompt_files+=("$temporary_prompt_file")
+    temporary_prompt_file=""
+
+    printf -v "$variable_name" '%s' "$value"
+    return 0
+}
+
+spool_fasta_from_stdin() {
+    local spool_code
+    local status
+    local attempt
+    local temp_directory
+    local temp_created=false
+
+    # Keep memory bounded and use the same 4095-byte chunk size as the FASTA
+    # readers. The complete stream is written to a private temporary file.
+    temp_directory="${TMPDIR:-/tmp}"
+    if [[ "$temp_directory" != /* ]]; then
+        temp_directory="$PWD/$temp_directory"
+    fi
+    if [[ ! -d "$temp_directory" ]]; then
+        printf '%s\n' '' \
+            "Error: TMPDIR does not point to an existing directory." \
+            "Fix TMPDIR or unset it to use /tmp." >&2
+        return 1
+    fi
+    for attempt in {1..10}; do
+        temporary_fasta_file="$temp_directory/plant-sequence-$$-$RANDOM-$RANDOM-$RANDOM-$RANDOM.fasta"
+        # Keep the path in the current shell so its signal cleanup can remove
+        # it. A short subshell applies a private umask and
+        # noclobber without changing the analyser's inherited environment.
+        # Mark it before opening so cleanup covers a signal in this tiny window.
+        temp_created=true
+        if (umask 077; set -o noclobber; : > "$temporary_fasta_file") 2>/dev/null; then
+            break
+        fi
+        temporary_fasta_file=""
+        temp_created=false
+    done
+
+    if [[ "$temp_created" != true ]]; then
+        printf '%s\n' '' \
+            "Error: the temporary file could not be created." \
+            "Check the permissions and the free space in the temporary directory." >&2
+        return 1
+    fi
+
+    spool_code=$'import sys\ntry:\n    with open(sys.argv[1], "wb") as output:\n        while True:\n            chunk = sys.stdin.buffer.read(4095)\n            if not chunk:\n                break\n            output.write(chunk)\nexcept OSError:\n    sys.exit(3)'
+    launching_child=true
+    python3 -c "$spool_code" "$temporary_fasta_file" <&0 >/dev/null 2>&1 &
+    active_child_pid=$!
+    launching_child=false
+    if wait_for_active_child; then
+        active_child_pid=""
+    else
+        status=$?
+        active_child_pid=""
+        case "$status" in
+            130|143|129)
+                printf '%s\n' '' "Error: reading from stdin was interrupted before the FASTA was complete." >&2
+                ;;
+            3)
+                printf '%s\n' '' \
+                    "Error: the temporary FASTA file could not be saved." \
+                    "Check the permissions and the free space in the temporary directory, or save the sequence to a file and pass its path." >&2
+                ;;
+            *)
+                printf '%s\n' '' \
+                    "Error: stdin could not be read to prepare the temporary FASTA file." \
+                    "Check the pipe and try again." >&2
+                ;;
+        esac
+        return 1
+    fi
+
+    if [[ ! -s "$temporary_fasta_file" ]]; then
+        printf '%s\n' '' \
+            "Error: no content was received on stdin." \
+            "Pass a path as the second argument, or pipe a FASTA file after the mode." >&2
+        return 1
+    fi
+
+    fasta_file="$temporary_fasta_file"
+    return 0
+}
+
+validate_path_text() {
+    local candidate="$1"
+    if [[ -z "$candidate" ]]; then
+        printf '%s\n' '' \
+            "Error: the path is empty." \
+            "Provide the path to a FASTA file." >&2
+        return 1
+    fi
+    # Use the byte-oriented C locale so behaviour does not change with the
+    # user's locale. Non-UTF-8 Unix filenames are allowed; control bytes are not.
+    local LC_ALL=C
+    if [[ "$candidate" =~ [[:cntrl:]] ]]; then
+        printf '%s\n' '' \
+            "Error: the path contains control characters." \
+            "The launcher does not support tabs or line breaks in paths; use a file name without them." >&2
+        return 1
+    fi
+}
+
+ask_what_to_do() {
+    local status
+    printf '%s\n' \
+        "Tools for plant nuclear sequences" \
+        "What would you like to do?" \
+        "1) Analyse a DNA sequence" \
+        "2) Analyse an RNA sequence" \
+        "3) Transcribe DNA to RNA"
+    if read_input "Choose an option: " tool_option; then
+        :
+    else
+        status=$?
+        if (( status == 1 )); then
+            printf '%s\n' '' \
+                "Error: no option was received." \
+                "Choose 1, 2 or 3, or give a mode followed by the path." >&2
+        fi
+        exit 1
+    fi
+
+    # Bash leaves the carriage return from CRLF input in the variable.
+    tool_option="${tool_option%$'\r'}"
+    tool_option="${tool_option#"${tool_option%%[![:space:]]*}"}"
+    tool_option="${tool_option%"${tool_option##*[![:space:]]}"}"
+
+    case "$tool_option" in
+        1) tool_module="scripts.dna_analysis" ;;
+        2) tool_module="scripts.rna_analysis" ;;
+        3) tool_module="scripts.transcription" ;;
+        *)
+            printf '%s\n' '' \
+                "Error: invalid option." \
+                "Choose 1, 2 or 3." \
+                "To automate, use: bash sylgen --dna-analysis path/to/file.fasta" \
+                "To pipe a FASTA, give the mode on the command line, for example: generator.py | bash sylgen --dna-analysis" >&2
+            exit 1
+            ;;
+    esac
+}
+
+ask_for_path() {
+    local status
+    if read_input "Enter the path to the FASTA file: " fasta_file; then
+        :
+    else
+        status=$?
+        if (( status == 1 )); then
+            printf '%s\n' '' \
+                "Error: no path was received." \
+                "Provide a file path after the mode or at the prompt." >&2
+        fi
+        exit 1
+    fi
+    fasta_file="${fasta_file%$'\r'}"
+    validate_path_text "$fasta_file" || exit 1
+}
+
+if (( $# > 2 )); then
+    printf '%s\n' '' \
+        "Error: too many arguments." \
+        "Usage: bash sylgen [--dna-analysis|--rna-analysis|--transcription] [path/to/file.fasta]" >&2
+    exit 1
+fi
+
+case $# in
+    0)
+        ask_what_to_do
+        ;;
+    1)
+        if [[ "$1" =~ $mode_regex ]]; then
+            set_tool_from_mode "$1"
+            mode_from_argument=true
+        else
+            validate_path_text "$1" || exit 1
+            if [[ "$1" == --* && ! -e "$1" ]]; then
+                printf '%s\n' '' \
+                    "Error: the argument is neither a valid mode nor an existing file." \
+                    "Valid modes are --dna-analysis, --rna-analysis and --transcription." \
+                    "To pass a file whose name starts with --, prefix it with ./, for example ./--file.fasta." >&2
+                exit 1
+            fi
+            fasta_file="$1"
+            ask_what_to_do
+        fi
+        ;;
+    2)
+        if [[ ! "$1" =~ $mode_regex ]]; then
+            printf '%s\n' '' "Error: the first argument must be --dna-analysis, --rna-analysis or --transcription." >&2
+            exit 1
+        fi
+        validate_path_text "$2" || exit 1
+        set_tool_from_mode "$1"
+        fasta_file="$2"
+        ;;
+esac
+
+if [[ -z "$fasta_file" ]]; then
+    if [[ "$mode_from_argument" == true && ! -t 0 ]]; then
+        spool_fasta_from_stdin || exit 1
+    else
+        ask_for_path
+    fi
+fi
+
+stdin_marker=false
+[[ "$fasta_file" == "-" ]] && stdin_marker=true
+
+if [[ "$fasta_file" == "~" || "$fasta_file" == "~/"* ]]; then
+    if [[ -z "${HOME:-}" ]]; then
+        printf '%s\n' '' \
+            "Error: '~' cannot be expanded because HOME is not set." \
+            "Provide an absolute path." >&2
+        exit 1
+    fi
+    if [[ "$fasta_file" == "~" ]]; then
+        fasta_file="$HOME"
+    else
+        fasta_file="$HOME${fasta_file:1}"
+    fi
+elif [[ "$fasta_file" == "~"* && "$fasta_file" == *"/"* ]]; then
+    printf '%s\n' '' \
+        "Error: expansion of ~user is not supported by the launcher." \
+        "Use ~/ for your own home directory or provide an absolute path." >&2
+    exit 1
+fi
+
+if [[ "$fasta_file" != /* ]]; then
+    fasta_file="$PWD/$fasta_file"
+fi
+
+if [[ "$stdin_marker" == true && ! -e "$fasta_file" ]]; then
+    printf '%s\n' '' \
+        "Error: there is no file named '-'." \
+        "To read FASTA from stdin, give only the mode and pipe the content; if the file is really named '-', it must exist, or you can use ./-" \
+        "Example: generator.py | bash sylgen --dna-analysis" >&2
+    exit 1
+fi
+
+if [[ -e "$fasta_file" && ! -f "$fasta_file" && ! -d "$fasta_file" ]]; then
+    printf '%s\n' '' \
+        "Error: the path is not a regular file." \
+        "The launcher does not process FIFOs, devices or sockets; provide a normal FASTA file." >&2
+    exit 1
+fi
+
+runner_code=$'import errno, os, runpy, sys\n\ndef output_error(error):\n    try:\n        fd = sys.stdout.fileno()\n        devnull = os.open(os.devnull, os.O_WRONLY)\n        os.dup2(devnull, fd)\n        os.close(devnull)\n    except Exception:\n        pass\n    if isinstance(error, BrokenPipeError) or error.errno == errno.EPIPE:\n        message = "\\nError: output was interrupted because the receiving command closed the pipe.\\nLet the command read the full report, or redirect the output to a file."\n    elif error.errno in (errno.ENOSPC, errno.EFBIG):\n        message = "\\nError: the report could not be completed because the output destination is full or has reached its limit.\\nFree up some space or choose another destination."\n    else:\n        message = "\\nError: the report could not be written to stdout.\\nCheck the output destination and try again."\n    try:\n        sys.stderr.write(message + "\\n")\n    except OSError:\n        pass\n    raise SystemExit(1)\n\nmodule_name = sys.argv[1]\nmodule_args = sys.argv[2:]\nsys.argv = [module_name] + module_args\ntry:\n    try:\n        runpy.run_module(module_name, run_name="__main__", alter_sys=True)\n    except SystemExit as exit_request:\n        exit_status = exit_request.code\n    else:\n        exit_status = 0\nexcept BrokenPipeError as error:\n    output_error(error)\nexcept OSError as error:\n    if error.errno in (errno.EPIPE, errno.ENOSPC, errno.EFBIG, errno.EBADF):\n        output_error(error)\n    raise\ntry:\n    sys.stdout.flush()\nexcept OSError as error:\n    if error.errno in (errno.EPIPE, errno.ENOSPC, errno.EFBIG, errno.EBADF):\n        output_error(error)\n    raise\nraise SystemExit(exit_status)'
+
+launching_child=true
+(
+        cd "$project_directory"
+        PYTHONUTF8=1 PYTHONIOENCODING=utf-8 exec python3 -c "$runner_code" "$tool_module" "$fasta_file"
+) &
+active_child_pid=$!
+launching_child=false
+if wait_for_active_child; then
+    active_child_pid=""
+    exit 0
+else
+    status=$?
+    active_child_pid=""
+    exit "$status"
+fi

@@ -94,105 +94,70 @@ File processing is performed in chunks of **4,095 characters** rather than loadi
 
 ## Repository structure
 
-```mermaid
-flowchart LR
-    ROOT["📁 sylgen/"]
-
-    ROOT --- GH["📁 .github/"]
-    ROOT --- AS["📁 assets/"]
-    ROOT --- CO["📁 core/"]
-    ROOT --- DO["📁 docs/"]
-    ROOT --- EX["📁 examples/"]
-    ROOT --- SC["📁 scripts/"]
-    ROOT --- TE["📁 tests/"]
-
-    ROOT --- GI["🔀 .gitignore"]
-    ROOT --- CC["🛡️ CODE_OF_CONDUCT.md"]
-    ROOT --- CT["🤝 CONTRIBUTING.md"]
-    ROOT --- LI["⚖️ LICENSE"]
-    ROOT --- RE["📖 README.md"]
-    ROOT --- SH["🚀 sylgen"]
-    ROOT --- ST["📏 STYLE_GUIDE.md"]
-
-    GH --- WF["📁 workflows/"]
-    WF --- W1["⚙️ tests.yaml"]
-
-    AS --- A1["🖼️ dark_bash_banner.svg"]
-    AS --- A2["🖼️ dark_python_banner.svg"]
-    AS --- A3["🖼️ light_bash_banner.svg"]
-    AS --- A4["🖼️ light_python_banner.svg"]
-    AS --- A5["🖼️ sylgen_compact_dark.svg"]
-    AS --- A6["🖼️ sylgen_compact_light.svg"]
-    AS --- A7["🖼️ sylgen_elongated_dark.svg"]
-    AS --- A8["🖼️ sylgen_elongated_light.svg"]
-    AS --- A9["🖼️ sylgen_extended_dark.svg"]
-    AS --- A10["🖼️ sylgen_extended_light.svg"]
-    AS --- A11["🖼️ sylgen_minimum_dark.svg"]
-    AS --- A12["🖼️ sylgen_minimum_light.svg"]
-    AS --- A13["🖼️ sylgen_standard_dark.svg"]
-    AS --- A14["🖼️ sylgen_standard_light.svg"]
-
-    CO --- C1["🐍 __init__.py"]
-    CO --- C2["🐍 dna.py"]
-    CO --- C3["🐍 fasta.py"]
-    CO --- C4["🐍 rna.py"]
-    CO --- C5["🐍 transcribe.py"]
-
-    DO --- D1["M ⬇️ biology.md"]
-    DO --- D2["M ⬇️ installation.md"]
-    DO --- D3["M ⬇️ math.md"]
-    DO --- D4["M ⬇️ usage.md"]
-
-    EX --- E1["🧬 DNA_AC007323.fasta"]
-    EX --- E2["🧬 DNA_AT1G65900.fasta"]
-    EX --- E3["🧬 DNA_AT5G10140.fasta"]
-    EX --- E4["🧬 mRNA_AT1G76400.fasta"]
-    EX --- E5["🧬 mRNA_AY087000.fasta"]
-    EX --- E6["🧬 mRNA_SEC1A.fasta"]
-
-    SC --- S1["🐍 dna_analysis.py"]
-    SC --- S2["🐍 rna_analysis.py"]
-    SC --- S3["🐍 transcription.py"]
-
-    TE --- TI["📁 integration"]
-    TE --- TU["📁 unit"]
-
-    TI --- I1["🐍 __init__.py"]
-    TI --- I2["🐍 helpers.py"]
-    TI --- I3["🐍 test_analysis_scripts.py"]
-    TI --- I4["🐍 test_launcher.py"]
-
-    TU --- TD["📁 data"]
-    TU --- U1["🐍 __init__.py"]
-    TU --- U2["🐍 test_dna.py"]
-    TU --- U3["🐍 test_fasta.py"]
-    TU --- U4["🐍 test_rna.py"]
-    TU --- U5["🐍 test_transcribe.py"]
-
-    TD --- T1["🧬 sequence.fasta"]
-    TD --- T2["🧬 short_sequence.fasta"]
-
-    classDef root fill:#17190F,color:#DDD8D1,stroke:#17190F,stroke-width:3px
-    classDef folder fill:#303222,color:#DDD8D1,stroke:#4C4C37,stroke-width:2px
-    classDef subfolder fill:#4C4C37,color:#DDD8D1,stroke:#6A6751,stroke-width:2px
-    classDef svg fill:#6A6751,color:#DDD8D1,stroke:#8C856E
-    classDef python fill:#8C856E,color:#17190F,stroke:#6A6751
-    classDef fasta fill:#B1A790,color:#17190F,stroke:#8C856E
-    classDef document fill:#DDD8D1,color:#17190F,stroke:#B1A790
-    classDef other fill:#6A6751,color:#DDD8D1,stroke:#8C856E
-
-    class ROOT root
-    class GH,AS,CO,DO,EX,SC,TE folder
-    class WF,TI,TU,TD subfolder
-
-    class A1,A2,A3,A4,A5,A6,A7,A8,A9,A10,A11,A12,A13,A14 svg
-
-    class C1,C2,C3,C4,C5,S1,S2,S3,I1,I2,I3,I4,U1,U2,U3,U4,U5 python
-
-    class E1,E2,E3,E4,E5,E6,T1,T2 fasta
-
-    class D1,D2,D3,D4,RE,CC,CT,ST document
-    class GI,LI,SH,W1 other
+```text
+sylgen/
+├── .github/
+│   └── workflows/
+│       └── tests.yaml
+├── assets/
+│   ├── dark_bash_banner.svg
+│   ├── dark_python_banner.svg
+│   ├── light_bash_banner.svg
+│   ├── light_python_banner.svg
+│   ├── sylgen_compact_dark.svg
+│   ├── sylgen_compact_light.svg
+│   ├── sylgen_elongated_dark.svg
+│   ├── sylgen_elongated_light.svg
+│   ├── sylgen_extended_dark.svg
+│   ├── sylgen_extended_light.svg
+│   ├── sylgen_minimum_dark.svg
+│   ├── sylgen_minimum_light.svg
+│   ├── sylgen_standard_dark.svg
+│   └── sylgen_standard_light.svg
+├── core/
+│   ├── __init__.py
+│   ├── dna.py
+│   ├── fasta.py
+│   ├── rna.py
+│   └── transcribe.py
+├── docs/
+│   ├── biology.md
+│   ├── installation.md
+│   ├── math.md
+│   └── usage.md
+├── examples/
+│   ├── DNA_AC007323.fasta
+│   ├── DNA_AT1G65900.fasta
+│   ├── DNA_AT5G10140.fasta
+│   ├── mRNA_AT1G76400.fasta
+│   ├── mRNA_AY087000.fasta
+│   └── mRNA_SEC1A.fasta
+├── scripts/
+│   ├── dna_analysis.py
+│   ├── rna_analysis.py
+│   └── transcription.py
+├── tests/
+│   ├── integration/
+│   │   ├── __init__.py
+│   │   ├── helpers.py
+│   │   ├── test_analysis_scripts.py
+│   │   └── test_launcher.py
+│   └── unit/
+│       ├── data/
+│       │   ├── sequence.fasta
+│       │   └── short_sequence.fasta
+│       ├── __init__.py
+│       ├── test_dna.py
+│       ├── test_fasta.py
+│       ├── test_rna.py
+│       └── test_transcribe.py
+├── .gitignore
+├── CODE_OF_CONDUCT.md
+├── CONTRIBUTING.md
+├── LICENSE
+├── README.md
+├── STYLE_GUIDE.md
+└── sylgen
 ```
 
 ## Documentation

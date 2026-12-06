@@ -17,7 +17,7 @@ jobs:
       # Install Python on that machine
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12.3"
+          python-version: "3.12"
 
       # Grant execute permissions to the launcher
       - name: Grant execute permissions to the launcher

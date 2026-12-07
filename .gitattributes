@@ -1,0 +1,2 @@
+# Force the detection of scripts without an extension as Shell scripts
+sylgen linguist-language=Shell linguist-detectable=true

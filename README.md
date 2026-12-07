@@ -152,6 +152,7 @@ sylgen/
 │       ├── test_rna.py
 │       └── test_transcribe.py
 ├── .gitignore
+├── .gitattributes
 ├── CODE_OF_CONDUCT.md
 ├── CONTRIBUTING.md
 ├── LICENSE

@@ -98,7 +98,8 @@ File processing is performed in chunks of **4,095 characters** rather than loadi
 sylgen/
 ├── .github/
 │   └── workflows/
-│       └── tests.yaml
+│       ├── tests.yaml
+│       └── update_release_branch.yaml
 ├── assets/
 │   ├── dark_bash_banner.svg
 │   ├── dark_python_banner.svg
@@ -151,8 +152,8 @@ sylgen/
 │       ├── test_fasta.py
 │       ├── test_rna.py
 │       └── test_transcribe.py
-├── .gitignore
 ├── .gitattributes
+├── .gitignore
 ├── CODE_OF_CONDUCT.md
 ├── CONTRIBUTING.md
 ├── LICENSE
